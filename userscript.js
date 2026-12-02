@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Stockfish 19 / Maia 3 Chess Board Assistant
+// @name         Stockfish 19 / Maia 3 / JerichBrylle-18 Chess Board Assistant
 // @namespace    https://github.com/Jbsroboticsandautomationengineerstudent/Chess-study-training
-// @version      1.7.0
-// @description  Switchable Stockfish 19 and Maia 3 board analysis
+// @version      1.8.0
+// @description  Switchable Stockfish 19, Maia 3, and JerichBrylle-18 board analysis
 // @match        https://www.chess.com/*
 // @match        https://chess.com/*
 // @run-at       document-idle
@@ -13,6 +13,7 @@
 // @connect      huggingface.co
 // @connect      cas-bridge.xethub.hf.co
 // @connect      cdn-lfs.hf.co
+// @connect      raw.githubusercontent.com
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -109,7 +110,7 @@
   let engineError = '';
   let engineCached = false;
   let cacheAvailable = true;
-  let engineMode = readSetting('engine') === 'maia' ? 'maia' : 'stockfish';
+  let engineMode = (() => { const s = readSetting('engine'); return s === 'maia' ? 'maia' : s === 'jb18' ? 'jb18' : 'stockfish'; })();
   let engineGeneration = 0;
   let maiaGeneration = 0;
   let maiaSession = null;
@@ -164,6 +165,803 @@
   let skinCheckedAt = 0;
   let boardSkin = {light: '#eeeed2', dark: '#769656', pieces: {}};
   const seenPositions = new Map();
+
+  // =====================================================================
+  // JerichBrylle-18 Engine — ported from iOS Tweak.xm
+  // Uses Stockfish.js as calculation backend, applies JB-18 personality,
+  // brain, instinct, gambit, and book systems on top via Boltzmann selection
+  // =====================================================================
+  const JB18_REPO_BASE = 'https://raw.githubusercontent.com/Jbsroboticsandautomationengineerstudent/Chess-study-training/main/jb18/';
+  const JB18_CACHE_NAME = 'jb18-data-v1';
+  const JB18_PVAL = [0, 1, 3, 3, 5, 9, 0];
+  const JB18_PSCALE = [1.7349, 2.0972, 0.2103, 0.4348, 2.8804, 0.2674, 0.1934];
+  const JB18_BASES = [
+    [0.26, 0.10, 0.10, 0.08, 0.22, 0.06, 0.18],
+    [0.16, 0.10, 0.28, 0.18, 0.10, 0.12, 0.06],
+    [0.10, 0.26, 0.10, 0.22, 0.10, 0.06, 0.16],
+  ];
+  const JB18_INSP_TILT = [
+    [0.08,-0.05,0.10,-0.03,0.15,0.05,0.20],[0.00,0.00,0.12,-0.05,0.25,0.10,0.15],
+    [-0.03,0.05,0.08,-0.02,0.18,0.08,0.12],[0.02,0.03,0.15,0.05,0.20,0.03,0.10],
+    [0.10,-0.02,0.08,-0.08,0.12,0.00,0.18],[0.06,0.10,0.12,0.15,-0.05,0.08,-0.03],
+    [0.04,0.12,0.05,0.10,-0.02,0.06,0.00],[0.12,0.15,-0.05,0.08,-0.08,0.02,-0.05],
+    [0.15,0.12,0.08,0.10,-0.10,0.05,-0.08],[0.10,0.18,0.06,0.12,-0.12,0.08,-0.03],
+    [0.03,-0.05,0.08,0.05,0.22,0.10,0.12],[-0.05,-0.08,0.15,-0.03,0.25,0.12,0.18],
+  ];
+  const JB18_INSP_RISK = [0.15,0.25,0.20,0.18,0.10,-0.10,-0.05,-0.15,-0.10,-0.12,0.20,0.30];
+  let jb18Elo = Math.max(400, Math.min(2800, Number(readSetting('jb18-elo') ?? 2800) || 2800));
+  let jb18OpeningBook = null;
+  let jb18MasterBook = null;
+  let jb18Instinct = null;
+  let jb18BooksLoading = false;
+  let jb18BooksLoaded = false;
+  let jb18Error = '';
+  let jb18SearchActive = false;
+  let jb18LastFen = '';
+  const jb18Brain = {
+    confidence: 0, frustration: 0, fear: 0, excitement: 0, lastEval: 0,
+    plan: 6, planSince: 0, moveCount: 0, playGambit: false,
+    inspTilt: new Float64Array(7), inspRisk: 0,
+    oppAggression: 0.3, oppGreed: 0.3, frustCarry: 0,
+    moodAlpha: [0.40, 0.35, 0.25],
+  };
+
+  function jb18InterpolateElo(elo) {
+    const anchors = [400, 1200, 1987, 2400, 2700, 2800];
+    const depths  = [1, 2, 4, 8, 12, 16];
+    const deltas  = [400, 110, 25, 18, 15, 15];
+    const pBlinks = [0.10, 0.12, 0.05, 0.01, 0.002, 0.0015];
+    const dBlinks = [700, 450, 220, 150, 120, 110];
+    const times   = [80, 150, 250, 400, 600, 800];
+    if (elo <= anchors[0]) return { depth: depths[0], window: deltas[0], pBlink: pBlinks[0], deltaBlink: dBlinks[0], timeMs: times[0] };
+    if (elo >= anchors[5]) return { depth: depths[5], window: deltas[5], pBlink: pBlinks[5], deltaBlink: dBlinks[5], timeMs: times[5] };
+    let i = 0;
+    while (i < 4 && anchors[i + 1] < elo) i++;
+    const t = (elo - anchors[i]) / (anchors[i + 1] - anchors[i]);
+    return {
+      depth: Math.round(depths[i] + t * (depths[i + 1] - depths[i])),
+      window: Math.round(deltas[i] + t * (deltas[i + 1] - deltas[i])),
+      pBlink: pBlinks[i] + t * (pBlinks[i + 1] - pBlinks[i]),
+      deltaBlink: Math.round(dBlinks[i] + t * (dBlinks[i + 1] - dBlinks[i])),
+      timeMs: Math.max(200, Math.round(times[i] + t * (times[i + 1] - times[i]))),
+    };
+  }
+
+  function jb18ParseBoard(fen) {
+    const b = { sq: new Int8Array(64), turn: 1, epSq: -1, kSq: [-1, -1] };
+    const parts = fen.split(' ');
+    let rank = 7, file = 0;
+    for (const ch of parts[0]) {
+      if (ch === '/') { rank--; file = 0; }
+      else if (ch >= '1' && ch <= '8') file += Number(ch);
+      else {
+        const s = rank * 8 + file;
+        const map = { p: 1, n: 2, b: 3, r: 4, q: 5, k: 6 };
+        const pt = map[ch.toLowerCase()] || 0;
+        if (pt) {
+          b.sq[s] = ch === ch.toUpperCase() ? pt : -pt;
+          if (pt === 6) b.kSq[ch === ch.toUpperCase() ? 1 : 0] = s;
+        }
+        file++;
+      }
+    }
+    b.turn = parts[1] === 'b' ? -1 : 1;
+    if (parts[3] && parts[3] !== '-') {
+      const ef = parts[3].charCodeAt(0) - 97, er = Number(parts[3][1]) - 1;
+      if (ef >= 0 && ef < 8 && er >= 0 && er < 8) b.epSq = er * 8 + ef;
+    }
+    return b;
+  }
+
+  function jb18PieceAttacks(b, from, pt, side, to) {
+    const df = (to & 7) - (from & 7), dr = (to >> 3) - (from >> 3);
+    switch (pt) {
+      case 1: return dr === side && (df === 1 || df === -1);
+      case 2: return (Math.abs(df) === 1 && Math.abs(dr) === 2) || (Math.abs(df) === 2 && Math.abs(dr) === 1);
+      case 6: return Math.abs(df) <= 1 && Math.abs(dr) <= 1 && (df || dr);
+      case 3: {
+        if (Math.abs(df) !== Math.abs(dr) || !df) return false;
+        const sf = df > 0 ? 1 : -1, sr = dr > 0 ? 1 : -1;
+        let f = (from & 7) + sf, r = (from >> 3) + sr;
+        while (f !== (to & 7) || r !== (to >> 3)) { if (b.sq[r * 8 + f]) return false; f += sf; r += sr; }
+        return true;
+      }
+      case 4: {
+        if (df && dr) return false;
+        const sf = Math.sign(df), sr = Math.sign(dr);
+        let f = (from & 7) + sf, r = (from >> 3) + sr;
+        while (f !== (to & 7) || r !== (to >> 3)) { if (b.sq[r * 8 + f]) return false; f += sf; r += sr; }
+        return true;
+      }
+      case 5: return jb18PieceAttacks(b, from, 3, side, to) || jb18PieceAttacks(b, from, 4, side, to);
+      default: return false;
+    }
+  }
+
+  function jb18SqAttackedBy(b, sq, side) {
+    for (let s = 0; s < 64; s++) {
+      const p = b.sq[s];
+      if ((p > 0 ? 1 : p < 0 ? -1 : 0) === side && jb18PieceAttacks(b, s, Math.abs(p), side, sq)) return true;
+    }
+    return false;
+  }
+
+  function jb18DoMove(b, from, to, promo) {
+    const a = { sq: new Int8Array(b.sq), turn: -b.turn, epSq: -1, kSq: [b.kSq[0], b.kSq[1]] };
+    const pt = Math.abs(a.sq[from]);
+    const side = a.sq[from] > 0 ? 1 : -1;
+    if (pt === 1 && to === b.epSq) a.sq[(from >> 3) * 8 + (to & 7)] = 0;
+    a.sq[to] = a.sq[from]; a.sq[from] = 0;
+    if (promo) a.sq[to] = promo * side;
+    if (pt === 6 && Math.abs((to & 7) - (from & 7)) === 2) {
+      let rf, rt;
+      if ((to & 7) > (from & 7)) { rf = (from >> 3) * 8 + 7; rt = (from >> 3) * 8 + 5; }
+      else { rf = (from >> 3) * 8; rt = (from >> 3) * 8 + 3; }
+      a.sq[rt] = a.sq[rf]; a.sq[rf] = 0;
+    }
+    if (pt === 6) a.kSq[side === 1 ? 1 : 0] = to;
+    return a;
+  }
+
+  function jb18CentreDist(sq) { return 1.0 - (Math.abs(3.5 - (sq & 7)) + Math.abs(3.5 - (sq >> 3))) / 7.0; }
+
+  function jb18GamePhase(b) {
+    let npm = 0;
+    for (let s = 0; s < 64; s++) { const pt = Math.abs(b.sq[s]); if (pt >= 2 && pt <= 5) npm += JB18_PVAL[pt]; }
+    return npm > 26 ? 0 : 1;
+  }
+
+  function jb18InstFeatures(b, from, to, promo) {
+    const f = new Float64Array(22);
+    const pt = Math.abs(b.sq[from]);
+    const side = b.sq[from] > 0 ? 1 : -1;
+    let capPt = 0;
+    if (b.sq[to] && (b.sq[to] > 0 ? 1 : -1) === -side) capPt = Math.abs(b.sq[to]);
+    if (pt === 1 && to === b.epSq) capPt = 1;
+    if (capPt) { f[0] = 1.0; f[1] = (JB18_PVAL[capPt] - (jb18SqAttackedBy(b, to, -side) ? JB18_PVAL[pt] : 0)) / 9.0; }
+    if (promo) f[3] = 1.0;
+    if (pt === 6 && Math.abs((to & 7) - (from & 7)) === 2) f[4] = 1.0;
+    if (pt >= 1 && pt <= 6) f[4 + pt] = 1.0;
+    f[11] = jb18CentreDist(to);
+    const back = side === 1 ? 0 : 7;
+    if ((pt === 2 || pt === 3) && (from >> 3) === back) f[12] = 1.0;
+    let dr = (to >> 3) - (from >> 3); if (side === -1) dr = -dr;
+    f[13] = dr > 0 ? dr / 7.0 : 0;
+    if (dr < 0) f[14] = 1.0;
+    if (capPt && JB18_PVAL[capPt] === JB18_PVAL[pt] && pt !== 1) f[21] = 1.0;
+    if (pt === 6) f[19] = jb18CentreDist(to) - jb18CentreDist(from);
+    const after = jb18DoMove(b, from, to, promo);
+    const movePt = promo || pt;
+    const oppK = b.kSq[(-side + 1) / 2];
+    if (oppK >= 0 && jb18SqAttackedBy(after, oppK, side)) f[2] = 1.0;
+    if (oppK >= 0) {
+      let cnt = 0;
+      for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+        const kf = (oppK & 7) + dx, kr = (oppK >> 3) + dy;
+        if (kf >= 0 && kf < 8 && kr >= 0 && kr < 8 && jb18PieceAttacks(after, to, movePt, side, kr * 8 + kf)) cnt++;
+      }
+      f[15] = cnt / 4.0;
+    }
+    if (pt !== 6 && jb18SqAttackedBy(after, to, -side)) {
+      let low = false;
+      for (let s = 0; s < 64 && !low; s++) {
+        const ap = after.sq[s], as2 = ap > 0 ? 1 : ap < 0 ? -1 : 0;
+        if (as2 === -side) {
+          const apt = Math.abs(ap);
+          if (JB18_PVAL[apt] < JB18_PVAL[pt] && jb18PieceAttacks(after, s, apt, -side, to)) low = true;
+        }
+      }
+      if (low || !jb18SqAttackedBy(after, to, side)) f[16] = JB18_PVAL[pt] / 9.0;
+    }
+    if (pt === 1) {
+      let passed = true;
+      for (let df2 = -1; df2 <= 1 && passed; df2++) {
+        const pf = (to & 7) + df2; if (pf < 0 || pf >= 8) continue;
+        if (side === 1) { for (let r = (to >> 3) + 1; r < 8 && passed; r++) if (after.sq[r * 8 + pf] === -1) passed = false; }
+        else { for (let r = (to >> 3) - 1; r >= 0 && passed; r--) if (after.sq[r * 8 + pf] === 1) passed = false; }
+      }
+      if (passed) f[18] = 1.0;
+    }
+    { let cnt = 0;
+      for (let s = 0; s < 64; s++) {
+        const sp = after.sq[s];
+        if ((sp > 0 ? 1 : sp < 0 ? -1 : 0) === -side && jb18PieceAttacks(after, to, movePt, side, s)) cnt++;
+      }
+      f[20] = cnt / 4.0;
+    }
+    return f;
+  }
+
+  function jb18KingZoneAttacks(b, kingSide) {
+    const kSq = b.kSq[kingSide === 1 ? 1 : 0];
+    if (kSq < 0) return 0;
+    let cnt = 0;
+    const opp = -kingSide;
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+      const f = (kSq & 7) + dx, r = (kSq >> 3) + dy;
+      if (f >= 0 && f < 8 && r >= 0 && r < 8 && jb18SqAttackedBy(b, r * 8 + f, opp)) cnt++;
+    }
+    return cnt;
+  }
+
+  function jb18BrainAmplitude(elo) { return 1.0 - 0.75 * Math.max(0, Math.min(1, (elo - 400) / 2400)); }
+
+  function jb18BrainNewGame() {
+    const carry = jb18Brain.frustCarry;
+    Object.assign(jb18Brain, {
+      confidence: 0, fear: 0, excitement: 0, lastEval: 0,
+      frustration: 0.5 * carry * 0.2, plan: 6, planSince: 0, moveCount: 0,
+      playGambit: Math.random() < 0.75, moodAlpha: [0.40, 0.35, 0.25],
+    });
+    for (let i = 0; i < 7; i++) {
+      let sum = 0;
+      for (let m = 0; m < 12; m++) sum += JB18_INSP_TILT[m][i];
+      jb18Brain.inspTilt[i] = sum / 12;
+    }
+    let riskSum = 0;
+    for (let m = 0; m < 12; m++) riskSum += JB18_INSP_RISK[m];
+    jb18Brain.inspRisk = riskSum / 12;
+    jb18Brain.oppAggression = 0.8 * jb18Brain.oppAggression + 0.2 * 0.3;
+    jb18Brain.oppGreed = 0.8 * jb18Brain.oppGreed + 0.2 * 0.3;
+  }
+
+  function jb18BrainFeel(b, side, vNow) {
+    const prev = jb18Brain.moveCount > 0 ? jb18Brain.lastEval : vNow;
+    const drop = prev - vNow;
+    jb18Brain.frustration *= 0.55;
+    if (drop >= 120 && Math.abs(prev) < 2000)
+      jb18Brain.frustration = Math.min(1.0, jb18Brain.frustration + Math.min(1.0, drop / 400));
+    const danger = jb18KingZoneAttacks(b, side);
+    jb18Brain.fear = 0.6 * jb18Brain.fear + 0.4 * Math.min(1, Math.max(0, (danger - 2) / 5));
+    const myAttack = jb18KingZoneAttacks(b, -side);
+    const rising = vNow - prev;
+    jb18Brain.excitement = 0.6 * jb18Brain.excitement + 0.4 * Math.min(1, Math.max(0, (myAttack - 2) / 5 + Math.max(0, rising) / 300));
+    jb18Brain.confidence = 0.7 * jb18Brain.confidence + 0.3 * Math.tanh(vNow / 300);
+    jb18Brain.lastEval = vNow;
+    jb18Brain.frustCarry = jb18Brain.frustration;
+    jb18Brain.moveCount++;
+  }
+
+  function jb18BrainUpdatePlan(b, side, v, ply) {
+    if (jb18Brain.plan < 6 && ply - jb18Brain.planSince < 14 && Math.abs(v - jb18Brain.lastEval) < 150) return;
+    let npm = 0;
+    for (let s = 0; s < 64; s++) { const pt = Math.abs(b.sq[s]); if (pt >= 2 && pt <= 5) npm += JB18_PVAL[pt]; }
+    const oppK = b.kSq[(-side + 1) / 2];
+    let hasPasser = false;
+    for (let s = 0; s < 64 && !hasPasser; s++) {
+      const p = b.sq[s]; if (!p) continue;
+      const pSide = p > 0 ? 1 : -1;
+      if (Math.abs(p) !== 1 || pSide !== side) continue;
+      const r = s >> 3, f = s & 7;
+      const adv = side === 1 ? r : (7 - r);
+      if (adv < 3) continue;
+      let passed = true;
+      for (let df = -1; df <= 1 && passed; df++) {
+        const pf = f + df; if (pf < 0 || pf >= 8) continue;
+        if (side === 1) { for (let pr = r + 1; pr < 8 && passed; pr++) if (b.sq[pr * 8 + pf] === -1) passed = false; }
+        else { for (let pr = r - 1; pr >= 0 && passed; pr--) if (b.sq[pr * 8 + pf] === 1) passed = false; }
+      }
+      if (passed) hasPasser = true;
+    }
+    let plan;
+    if (npm <= 14) plan = hasPasser ? 2 : 3;
+    else if (v >= 180) plan = 4;
+    else if (v <= -150) plan = 5;
+    else if (oppK >= 0) { const kf = oppK & 7; plan = kf >= 5 ? 0 : kf <= 2 ? 1 : 6; }
+    else plan = 6;
+    if (plan !== jb18Brain.plan) jb18Brain.planSince = ply;
+    jb18Brain.plan = plan;
+  }
+
+  function jb18BrainRisk(elo) {
+    const A = jb18BrainAmplitude(elo);
+    let r = 0.6 * jb18Brain.excitement + 0.5 * jb18Brain.frustration - 0.6 * jb18Brain.fear
+      + 0.35 * (0.5 - jb18Brain.oppAggression) - 0.25 * Math.max(0, jb18Brain.oppAggression - 0.5) * 2;
+    r += jb18Brain.inspRisk;
+    return Math.max(-1, Math.min(1, A * r + (1 - A) * 0.3 * r));
+  }
+
+  function jb18BrainTauMult(elo) { return 1.0 + jb18BrainAmplitude(elo) * 0.6 * jb18Brain.frustration; }
+
+  function jb18BrainBlinkMult(elo, ply) {
+    const A = jb18BrainAmplitude(elo), fat = Math.max(0, Math.min(1, (ply - 80) / 120));
+    return Math.max(0.7, Math.min(2.5, 1.0 + A * (0.8 * jb18Brain.frustration + 0.5 * jb18Brain.fear + 0.6 * fat)));
+  }
+
+  function jb18BrainPlanBonus(b, from, to, side, vBest) {
+    const pt = Math.abs(b.sq[from]);
+    const oppK = b.kSq[(-side + 1) / 2];
+    switch (jb18Brain.plan) {
+      case 0: case 1: {
+        if (oppK < 0 || pt === 6) return 0;
+        const d0 = Math.max(Math.abs((from & 7) - (oppK & 7)), Math.abs((from >> 3) - (oppK >> 3)));
+        const d1 = Math.max(Math.abs((to & 7) - (oppK & 7)), Math.abs((to >> 3) - (oppK >> 3)));
+        return d1 < d0 ? 1.0 : 0.0;
+      }
+      case 2: {
+        if (pt === 1) { const adv = side === 1 ? (from >> 3) : (7 - (from >> 3)); if (adv >= 3) return 1.0; }
+        if (pt === 4) return 0.6;
+        return 0;
+      }
+      case 3: {
+        if (pt !== 6) return 0;
+        const d0 = Math.abs(3.5 - (from & 7)) + Math.abs(3.5 - (from >> 3));
+        const d1 = Math.abs(3.5 - (to & 7)) + Math.abs(3.5 - (to >> 3));
+        return d1 < d0 ? 1.0 : 0.0;
+      }
+      case 4: {
+        let capPt = 0;
+        if (b.sq[to] && (b.sq[to] > 0 ? 1 : -1) === -side) capPt = Math.abs(b.sq[to]);
+        return (capPt >= 2 && JB18_PVAL[capPt] >= JB18_PVAL[pt]) ? 1.0 : 0.0;
+      }
+      case 5: {
+        const af = jb18DoMove(b, from, to, 0);
+        const oK = b.kSq[(-side + 1) / 2];
+        const chk = oK >= 0 && jb18SqAttackedBy(af, oK, side);
+        let cpt = 0;
+        if (b.sq[to] && (b.sq[to] > 0 ? 1 : -1) === -side) cpt = Math.abs(b.sq[to]);
+        return (chk || cpt) ? 0.6 : 0.0;
+      }
+      case 6: {
+        if (pt >= 2 && pt <= 4) {
+          let a0 = 0, a1 = 0;
+          const af = jb18DoMove(b, from, to, 0);
+          for (let s = 0; s < 64; s++) { if (jb18PieceAttacks(b, from, pt, side, s)) a0++; if (jb18PieceAttacks(af, to, pt, side, s)) a1++; }
+          return a1 >= a0 + 3 ? 1.0 : 0.0;
+        }
+        return 0;
+      }
+      default: return 0;
+    }
+  }
+
+  function jb18BrainDrawFeeling(vBest) {
+    if (vBest >= -40) return -0.3;
+    if (vBest <= -150) return 0.3;
+    return 0;
+  }
+
+  function jb18PersonalityJ(b, from, to, promo, side, evalScore) {
+    const pt = Math.abs(b.sq[from]);
+    let capPt = 0;
+    if (b.sq[to] && (b.sq[to] > 0 ? 1 : -1) === -side) capPt = Math.abs(b.sq[to]);
+    if (pt === 1 && to === b.epSq) capPt = 1;
+    const af = jb18DoMove(b, from, to, promo);
+    const oppK = b.kSq[(-side + 1) / 2], myK = b.kSq[(side + 1) / 2];
+    const chk = oppK >= 0 && jb18SqAttackedBy(af, oppK, side);
+    let myAtt = 0, opAtt = 0;
+    if (oppK >= 0) for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+      const f = (oppK & 7) + dx, r = (oppK >> 3) + dy;
+      if (f >= 0 && f < 8 && r >= 0 && r < 8 && jb18SqAttackedBy(af, r * 8 + f, side)) myAtt++;
+    }
+    if (myK >= 0) for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+      const f = (myK & 7) + dx, r = (myK >> 3) + dy;
+      if (f >= 0 && f < 8 && r >= 0 && r < 8 && jb18SqAttackedBy(af, r * 8 + f, -side)) opAtt++;
+    }
+    const cTo = jb18CentreDist(to), cFr = jb18CentreDist(from);
+    let dr = (to >> 3) - (from >> 3); if (side === -1) dr = -dr;
+    const back = side === 1 ? 0 : 7;
+    const dev = (pt === 2 || pt === 3) && (from >> 3) === back;
+    const castle = pt === 6 && Math.abs((to & 7) - (from & 7)) === 2;
+    const quiet = !capPt && !chk;
+    const behind = evalScore < -100 ? Math.min(1, (-evalScore - 100) / 300) : 0;
+    let pcs = 0; for (let s = 0; s < 64; s++) if (b.sq[s]) pcs++;
+    const cx = Math.min(1, pcs / 28);
+    const raw = [
+      (myAtt - opAtt) / 10,
+      (capPt ? (JB18_PVAL[capPt] - JB18_PVAL[pt]) / 9 : 0) + (cTo - cFr) * 0.5,
+      quiet ? cx * 0.8 : 0,
+      (dr > 0 ? dr / 7 : 0) + (castle ? 0.5 : 0) + (dev ? 0.3 : 0),
+      myAtt / 4 + (capPt && !jb18SqAttackedBy(b, to, side) ? 0.5 : 0),
+      behind * ((chk ? 1 : 0) + (capPt ? 0.5 : 0)),
+      (dev ? 0.5 : 0) + (dr > 0 ? dr / 14 : 0) + (chk ? 0.3 : 0),
+    ];
+    let J = 0;
+    for (let i = 0; i < 7; i++) {
+      const hat = Math.tanh(raw[i] / (2 * JB18_PSCALE[i]));
+      const w = (JB18_BASES[0][i] * jb18Brain.moodAlpha[0] + JB18_BASES[1][i] * jb18Brain.moodAlpha[1] + JB18_BASES[2][i] * jb18Brain.moodAlpha[2])
+        * (1 + jb18Brain.inspTilt[i]);
+      J += w * hat;
+    }
+    return J;
+  }
+
+  function jb18FenToEPD(fen) {
+    let spaces = 0;
+    for (let i = 0; i < fen.length; i++) {
+      if (fen[i] === ' ') { spaces++; if (spaces === 4) return fen.substring(0, i); }
+    }
+    return fen;
+  }
+
+  const JB18_GAMBIT = [
+    ["2kr1b1r/ppp2ppp/2n1b3/q5N1/3p4/5N2/PPP2PPP/R1BQR1K1 w - -","g5e6"],
+    ["2kr1b1r/ppp3pp/2n1p3/q7/3p4/5N2/PPP2PPP/R1BQR1K1 w - -","e1e6"],
+    ["r1b1k1nr/pppp1ppp/2n2q2/b7/2B1P3/1Qp2N2/P4PPP/RNB2RK1 w kq -","e4e5"],
+    ["r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq -","d2d4"],
+    ["rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq -","g1f3"],
+    ["rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq -","e7e5"],
+    ["rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -","e2e4"],
+    ["r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq -","d2d4"],
+    ["rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq -","b8c6"],
+    ["r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq -","f1c4"],
+    ["r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R b KQkq -","g8f6"],
+    ["r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/3P1N2/PPP2PPP/RNBQK2R b KQkq -","f8e7"],
+    ["r1bqkb1r/pppp1ppp/2n2n2/4p3/2BPP3/5N2/PPP2PPP/RNBQK2R b KQkq -","e5d4"],
+    ["r1bqkb1r/pppp1ppp/2n2n2/8/2BpP3/5N2/PPP2PPP/RNBQK2R w KQkq -","e1g1"],
+    ["r1bqkb1r/pppp1ppp/2n2n2/8/2BpP3/5N2/PPP2PPP/RNBQ1RK1 b kq -","f6e4"],
+    ["r1bqkb1r/pppp1ppp/2n5/8/2Bpn3/5N2/PPP2PPP/RNBQ1RK1 w kq -","f1e1"],
+    ["r1bqkb1r/pppp1ppp/2n5/8/2Bpn3/5N2/PPP2PPP/RNBQR1K1 b kq -","d7d5"],
+    ["r1bqkb1r/ppp2ppp/2n5/3p4/2Bpn3/5N2/PPP2PPP/RNBQR1K1 w kq -","c4d5"],
+    ["rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq -","g8f6"],
+    ["rnbqkbnr/pppppppp/8/8/2P5/8/PP1PPPPP/RNBQKBNR b KQkq -","g8f6"],
+    ["rnbqkb1r/pppppppp/5n2/8/2PP4/8/PP2PPPP/RNBQKBNR b KQkq -","c7c5"],
+    ["rnbqkb1r/pppppppp/5n2/8/2P5/2N5/PP1PPPPP/R1BQKBNR b KQkq -","c7c5"],
+    ["rnbqkb1r/pp1ppppp/5n2/2p5/2PP4/5N2/PP2PPPP/RNBQKB1R b KQkq -","c5d4"],
+  ];
+
+  function jb18GambitLookup(fen) {
+    if (!jb18Brain.playGambit) return '';
+    const epd = jb18FenToEPD(fen);
+    for (const [gepd, uci] of JB18_GAMBIT) if (epd === gepd) return uci;
+    return '';
+  }
+
+  function jb18BookLookup(fen) {
+    if (!jb18OpeningBook && !jb18MasterBook) return '';
+    const epd = jb18FenToEPD(fen);
+    const combined = {};
+    for (const book of [jb18OpeningBook, jb18MasterBook]) {
+      if (!book) continue;
+      const node = book[epd];
+      if (!node || typeof node !== 'object') continue;
+      for (const [uci, entry] of Object.entries(node)) {
+        if (uci === '@names' || typeof entry !== 'object') continue;
+        if (combined[uci]) {
+          combined[uci].n += (entry.n || 0);
+          combined[uci].sharp += (entry.sharp || 0);
+        } else {
+          combined[uci] = { n: entry.n || 0, sharp: entry.sharp || 0 };
+        }
+      }
+    }
+    const keys = Object.keys(combined);
+    if (!keys.length) return '';
+    const candidates = keys.map(uci => {
+      const e = combined[uci];
+      const pop = Math.log(1 + e.n) / Math.log(11);
+      const sharpRatio = Math.min(1, e.sharp / Math.max(1, e.n));
+      const taste = 1.2 * pop + 0.3 * sharpRatio;
+      const noise = (Math.random() - 0.5) * 0.08;
+      return { uci, score: taste + noise };
+    });
+    const maxScore = Math.max(...candidates.map(c => c.score));
+    let sum = 0;
+    for (const c of candidates) { c.prob = Math.exp((c.score - maxScore) * 12); sum += c.prob; }
+    let r = Math.random() * sum;
+    for (const c of candidates) { r -= c.prob; if (r <= 0) return c.uci; }
+    return candidates[candidates.length - 1].uci;
+  }
+
+  async function jb18LoadBooks() {
+    if (jb18BooksLoaded || jb18BooksLoading) return;
+    jb18BooksLoading = true;
+    setStatus('JB-18 · Loading book data…');
+    try {
+      const load = async (name) => {
+        const url = `${JB18_REPO_BASE}${name}`;
+        try {
+          const cached = await cachedAsset(url);
+          if (cached) return JSON.parse(await cached.text());
+        } catch { /* cache miss */ }
+        setStatus(`JB-18 · Downloading ${name}…`);
+        const blob = await downloadAsset(url);
+        await saveEngineAsset(url, blob);
+        return JSON.parse(await blob.text());
+      };
+      const [openings, masterbook, instinct] = await Promise.all([
+        load('jb18_openings.json'), load('jb18_masterbook.json'), load('jb18_instinct.json')
+      ]);
+      jb18OpeningBook = openings?.tree || openings;
+      jb18MasterBook = masterbook?.tree || masterbook;
+      jb18Instinct = instinct;
+      jb18BooksLoaded = true;
+      jb18BooksLoading = false;
+      jb18Error = '';
+      setStatus('JB-18 · Books loaded. Scanning board…');
+    } catch (err) {
+      jb18BooksLoading = false;
+      jb18Error = `JB-18 book load failed: ${err.message}`;
+      setStatus(jb18Error);
+    }
+  }
+
+  function jb18SelectMove(scoredMoves, fen, elo) {
+    if (!scoredMoves.length) return null;
+    const ep = jb18InterpolateElo(elo);
+    const ply = Number(fen.split(' ')[5] || 1) * 2 - (fen.split(' ')[1] === 'w' ? 2 : 1);
+    const isNewGame = ply <= 1;
+    if (isNewGame) jb18BrainNewGame();
+
+    const gambitMove = jb18GambitLookup(fen);
+    if (gambitMove) {
+      const match = scoredMoves.find(m => m.uci === gambitMove);
+      if (match) return match;
+    }
+
+    const bookMove = jb18BookLookup(fen);
+    if (bookMove) {
+      const match = scoredMoves.find(m => m.uci === bookMove);
+      if (match) return match;
+    }
+
+    const bestScore = scoredMoves[0].cp;
+    const instBoard = jb18ParseBoard(fen);
+    const instPhase = jb18GamePhase(instBoard);
+    const brainSide = instBoard.turn;
+    const hasInstinct = jb18Instinct && jb18Instinct.w;
+    const instW = hasInstinct ? jb18Instinct.w : [[],[]];
+
+    jb18BrainFeel(instBoard, brainSide, bestScore);
+    jb18BrainUpdatePlan(instBoard, brainSide, bestScore, ply);
+
+    let persScale = Math.max(0, (2600 - elo) / 1200);
+    persScale = persScale * persScale;
+
+    const blinkP = persScale * ep.pBlink * jb18BrainBlinkMult(elo, ply);
+    if (blinkP > 0 && Math.random() < blinkP && scoredMoves.length > 1) {
+      const blinkPool = scoredMoves.filter(m => m.cp < bestScore - ep.window && m.cp >= bestScore - ep.deltaBlink);
+      if (blinkPool.length) return blinkPool[Math.floor(Math.random() * blinkPool.length)];
+    }
+
+    const tau = (0.08 + 0.04 * jb18Brain.moodAlpha[2]) * jb18BrainTauMult(elo);
+    const brainA = jb18BrainAmplitude(elo);
+    const brainRiskVal = jb18BrainRisk(elo);
+    const instAlpha = hasInstinct ? 0.4 : 0;
+
+    const eligible = scoredMoves.filter(m => m.cp >= bestScore - ep.window);
+    if (eligible.length <= 1 || tau < 0.001) return scoredMoves[0];
+
+    const maxS = eligible[0].cp;
+    const probs = [];
+    let sumP = 0;
+    for (const e of eligible) {
+      let from = -1, to = -1, pm = 0;
+      if (e.uci.length >= 4) {
+        from = (e.uci.charCodeAt(1) - 49) * 8 + (e.uci.charCodeAt(0) - 97);
+        to = (e.uci.charCodeAt(3) - 49) * 8 + (e.uci.charCodeAt(2) - 97);
+        if (e.uci.length >= 5) pm = { q: 5, r: 4, b: 3, n: 2 }[e.uci[4]] || 0;
+      }
+
+      let instLogit = 0;
+      if (hasInstinct && from >= 0) {
+        const feat = jb18InstFeatures(instBoard, from, to, pm);
+        for (let fi = 0; fi < 22; fi++) instLogit += instW[instPhase][fi] * feat[fi];
+      }
+
+      const persJ = from >= 0 ? jb18PersonalityJ(instBoard, from, to, pm, brainSide, bestScore) : 0;
+      const planB = from >= 0 ? jb18BrainPlanBonus(instBoard, from, to, brainSide, bestScore) : 0;
+      const drawF = jb18BrainDrawFeeling(bestScore);
+      const brainJ = 0.10 * (0.5 + 0.5 * brainA) * planB + 0.06 * brainRiskVal * persJ + 0.25 * drawF;
+
+      let baitJ = 0;
+      if (from >= 0 && ep.depth >= 6 && e.cp >= bestScore - 10) {
+        const afterBait = jb18DoMove(instBoard, from, to, pm);
+        const movePt = pm || Math.abs(instBoard.sq[from]);
+        if (movePt !== 6 && jb18SqAttackedBy(afterBait, to, -brainSide) && !jb18SqAttackedBy(afterBait, to, brainSide)) {
+          const hangVal = JB18_PVAL[movePt] * 100;
+          if (hangVal >= 250 || (hangVal >= 100 && ply < 24)) {
+            const wBait = 0.12 * (1 + 0.6 * jb18Brain.moodAlpha[2] + 0.4 * jb18Brain.moodAlpha[0]);
+            baitJ = wBait * Math.tanh(hangVal / 300);
+          }
+        }
+      }
+
+      const exponent = (e.cp - maxS) / (tau * 100) + persScale * (instAlpha * instLogit + 0.3 * persJ + brainJ + baitJ);
+      const p = Math.exp(exponent);
+      probs.push(p);
+      sumP += p;
+    }
+
+    let r = Math.random() * sumP;
+    for (let i = 0; i < eligible.length; i++) {
+      r -= probs[i];
+      if (r <= 0) return eligible[i];
+    }
+    return eligible[eligible.length - 1];
+  }
+
+  let jb18Generation = 0;
+  let jb18PendingFen = null;
+
+  function jb18RequestAnalysis(fen) {
+    if (engineMode !== 'jb18' || !game || fen === jb18LastFen) return;
+    jb18LastFen = fen;
+    if (!jb18BooksLoaded && !jb18BooksLoading) void jb18LoadBooks();
+
+    clearTimeout(autoPlayTimer);
+    autoPlayToken++;
+    showStockfishAutoPlan(null);
+
+    if (!game.moves().length) { setStatus('No legal moves in this position.'); return; }
+
+    if (!engineReady && !engineStarting) {
+      jb18PendingFen = fen;
+      void startJB18Engine();
+      return;
+    }
+    if (!engineReady) { jb18PendingFen = fen; return; }
+
+    jb18PendingFen = null;
+    jb18SearchActive = true;
+    const gen = ++jb18Generation;
+    const ep = jb18InterpolateElo(jb18Elo);
+    const searchDepth = Math.max(ep.depth, 11);
+    const legal = game.moves({ verbose: true }).map(m => `${m.from}${m.to}${m.promotion || ''}`);
+    const multipv = Math.min(legal.length, 20);
+
+    configureStockfishStrength();
+    worker.postMessage('setoption name UCI_LimitStrength value false');
+    worker.postMessage(`setoption name MultiPV value ${multipv}`);
+    worker.postMessage(`position fen ${fen}`);
+    worker.postMessage(`go depth ${searchDepth}`);
+    setStatus(`JB-18 · analyzing depth ${searchDepth}…`);
+
+    const lines = new Map();
+    let finished = false;
+
+    const originalOnMessage = worker.onmessage;
+    worker.onmessage = event => {
+      if (gen !== jb18Generation || engineMode !== 'jb18') {
+        worker.onmessage = originalOnMessage;
+        return;
+      }
+      for (const line of String(event.data).split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        if (line.startsWith('info ') && !finished) {
+          const score = /\bscore (cp|mate) (-?\d+)/.exec(line);
+          if (!score || /\b(?:upperbound|lowerbound)\b/.test(line)) continue;
+          const foundDepth = Number(/\bdepth (\d+)/.exec(line)?.[1] || 0);
+          const rank = Number(/\bmultipv (\d+)/.exec(line)?.[1] || 1);
+          const pv = /\bpv ([a-h][1-8][a-h][1-8][qrbn]?)/.exec(line)?.[1];
+          if (!pv || !legal.includes(pv)) continue;
+          const cp = score[1] === 'cp' ? Number(score[2]) : (score[1] === 'mate' ? (Number(score[2]) > 0 ? 9999 : -9999) : 0);
+          const wdl = /\bwdl (\d+) (\d+) (\d+)/.exec(line);
+          const prev = lines.get(rank);
+          if (!prev || foundDepth >= prev.depth) lines.set(rank, { uci: pv, cp, depth: foundDepth, wdl: wdl ? wdl.slice(1).map(Number) : null });
+          if (rank === 1) {
+            showValue({ cp, wdl: wdl ? wdl.slice(1).map(Number) : null }, game.turn() === 'b');
+            setStatus(`JB-18 · depth ${foundDepth}/${searchDepth}`);
+          }
+          continue;
+        }
+        if (line.startsWith('bestmove ') && !finished) {
+          finished = true;
+          jb18SearchActive = false;
+          worker.onmessage = originalOnMessage;
+
+          const allMoves = [...lines.values()].sort((a, b) => b.cp - a.cp);
+          if (!allMoves.length) { clearPrediction(); setStatus('JB-18 returned no moves.'); return; }
+
+          const selected = jb18SelectMove(allMoves, fen, jb18Elo);
+          if (!selected) { clearPrediction(); return; }
+
+          const best = allMoves[0];
+          shownMoves = [{ uci: selected.uci, label: `${selected.cp >= 0 ? '+' : ''}${selected.cp} cp`,
+            metric: 'JB-18 · engine score', rank: 1, color: STRONGEST_COLOR, icon: null, category: 'Best', opacity: 1 }];
+
+          if (multiArrowPage()) {
+            for (let i = 0; i < Math.min(allMoves.length, MAX_BOARD_ARROWS); i++) {
+              const m = allMoves[i];
+              if (m.uci === selected.uci) continue;
+              const loss = Math.max(0, best.cp - m.cp);
+              const cat = qualityFromLoss(loss, best.cp, m.cp, false).category;
+              const visual = REVIEW_PALETTE[cat];
+              shownMoves.push({ uci: m.uci, label: `${m.cp >= 0 ? '+' : ''}${m.cp} cp`,
+                metric: `${cat} · engine score`, rank: shownMoves.length + 1,
+                color: visual?.color || '#9ebcda', icon: visual?.icon, category: cat,
+                opacity: Math.max(0.42, 1 - shownMoves.length * 0.07) });
+            }
+          }
+
+          movesEl.replaceChildren();
+          for (const move of shownMoves) {
+            const item = document.createElement('li');
+            item.textContent = `${move.uci} · ${move.metric} ${move.label}`;
+            if (move.color) item.style.color = move.color;
+            movesEl.appendChild(item);
+          }
+
+          showValue({ cp: best.cp, wdl: best.wdl }, game.turn() === 'b');
+          stockfishAutoPlan = { fen, uci: selected.uci, cp: selected.cp, category: 'Best' };
+          drawArrows();
+          maybeAutoPlay(fen, selected.uci);
+          setStatus(`JB-18 · depth ${allMoves[0]?.depth || searchDepth} · ${game.turn() === 'b' ? 'Black' : 'White'} to move`);
+          publishStreamState();
+          return;
+        }
+      }
+    };
+  }
+
+  async function startJB18Engine() {
+    if (engineStarting || engineReady) {
+      if (engineReady && jb18PendingFen) jb18RequestAnalysis(jb18PendingFen);
+      return;
+    }
+    const generation = ++engineGeneration;
+    if (worker) worker.terminate();
+    if (workerUrl) URL.revokeObjectURL(workerUrl);
+    if (wasmBlobUrl) URL.revokeObjectURL(wasmBlobUrl);
+    worker = null; workerUrl = wasmBlobUrl = '';
+    engineReady = engineStarting = false;
+    activeSearch = pendingSearch = null;
+    lastFen = '';
+    engineStarting = true;
+    engineError = '';
+    engineCached = false;
+    setStatus('JB-18 · Loading Stockfish 19 backend…');
+    try {
+      const scriptAsset = await loadEngineAsset(ENGINE_SCRIPT, 'script');
+      if (generation !== engineGeneration || engineMode !== 'jb18') return;
+      const wasmAsset = await loadEngineAsset(ENGINE_WASM, 'WASM', (loaded, total) => {
+        if (generation !== engineGeneration || engineMode !== 'jb18') return;
+        const progress = Number.isFinite(total) && total > 0 ? `${Math.min(100, Math.floor(100 * loaded / total))}%` : `${(Math.max(0, loaded) / 1e6).toFixed(1)} MB`;
+        setStatus(`JB-18 · Downloading backend WASM: ${progress}`);
+      });
+      if (generation !== engineGeneration || engineMode !== 'jb18') return;
+      engineCached = scriptAsset.cached && wasmAsset.cached;
+      setStatus('JB-18 · Starting Stockfish backend…');
+      workerUrl = URL.createObjectURL(new Blob([scriptAsset.blob], { type: 'text/javascript' }));
+      wasmBlobUrl = URL.createObjectURL(new Blob([wasmAsset.blob], { type: 'application/wasm' }));
+      worker = new Worker(`${workerUrl}#${encodeURIComponent(wasmBlobUrl)}`);
+      worker.onmessage = event => {
+        if (generation !== engineGeneration || engineMode !== 'jb18') return;
+        for (const line of String(event.data).split(/\r?\n/)) {
+          if (line === 'info WillOutputEngineDownloadProgress') {
+            const channel = new MessageChannel();
+            channel.port1.onmessage = progress => {
+              if (engineReady) { channel.port1.close(); return; }
+              setStatus(`JB-18 · Loading backend WASM: ${Math.min(100, Math.round(100 * (progress.data?.percent || 0)))}%`);
+              if ((progress.data?.percent || 0) >= 1) channel.port1.close();
+            };
+            worker.postMessage({ progressPort: channel.port2 }, [channel.port2]);
+          } else if (line.trim() === 'uciok') {
+            worker.postMessage('setoption name Hash value 32');
+            worker.postMessage('setoption name MultiPV value 1');
+            worker.postMessage('setoption name Skill Level value 20');
+            worker.postMessage('setoption name UCI_LimitStrength value false');
+            worker.postMessage('setoption name UCI_ShowWDL value true');
+            worker.postMessage('isready');
+          } else if (line.trim() === 'readyok') {
+            engineStarting = false;
+            engineReady = true;
+            engineError = '';
+            setStatus('JB-18 ready. Scanning board…');
+            if (jb18PendingFen) jb18RequestAnalysis(jb18PendingFen);
+            else scan();
+          }
+        }
+      };
+      worker.onerror = event => {
+        if (generation !== engineGeneration) return;
+        engineStarting = engineReady = false;
+        engineError = `JB-18 backend failed: ${event.message || 'worker error'}`;
+        setStatus(engineError);
+        worker?.terminate(); worker = null;
+        if (workerUrl) URL.revokeObjectURL(workerUrl);
+        if (wasmBlobUrl) URL.revokeObjectURL(wasmBlobUrl);
+        workerUrl = wasmBlobUrl = '';
+      };
+      worker.postMessage('setoption name CanOutputEngineDownloadProgress');
+      worker.postMessage('uci');
+    } catch (error) {
+      if (generation !== engineGeneration) return;
+      engineStarting = engineReady = false;
+      engineError = `JB-18 backend failed: ${error.message}`;
+      setStatus(engineError);
+    }
+  }
 
   const style = document.createElement('style');
   style.textContent = `
@@ -722,7 +1520,9 @@
           ? 'Blue: strongest Maia policy move (p = move probability). M = Maia expected outcome.'
           : 'Blue: strongest Maia policy move (p = probability). M colors are provisional.'
         : 'Blue: strongest search move. cp = side-to-move score at the displayed search depth.'
-      : engineMode === 'maia'
+      : engineMode === 'jb18'
+        ? 'Blue: JB-18 selected move. cp = engine score with personality + master book.'
+        : engineMode === 'maia'
         ? 'Blue: strongest Maia policy move (p = probability); checking value categories.'
         : 'Blue: strongest search move. cp = side-to-move score; checking other moves.';
     if (engineMode === 'stockfish' && stockfishElo < STOCKFISH_NATIVE_MIN_ELO &&
@@ -749,8 +1549,7 @@
   }
   function botThinkingDelay() {
     if (!botGamePage()) return 0;
-    // A bounded illustrative clock density: t0 + lognormal noise. Its parameters
-    // are not fitted to human games, so this is a bot-game pace control only.
+    if (engineMode === 'jb18') return Math.round(800 + Math.random() * 600);
     const choices = Math.min(40, game?.moves().length || 20);
     const displayedProbability = engineMode === 'maia' ? parseFloat(shownMoves[0]?.label) : NaN;
     const probability = Number.isFinite(displayedProbability)
@@ -808,6 +1607,8 @@
     }
   }
   function currentAutoMove() {
+    if (engineMode === 'jb18')
+      return stockfishAutoPlan?.fen === game?.fen() ? stockfishAutoPlan.uci : null;
     return engineMode === 'stockfish'
       ? stockfishAutoPlan?.fen === game?.fen() ? stockfishAutoPlan.uci : null
       : shownMoves[0]?.uci;
@@ -1097,7 +1898,9 @@
     const fen = game.fen();
     if (fenEl.textContent !== fen) fenEl.textContent = fen;
     renderCategoryList();
-    if (engineMode === 'maia') {
+    if (engineMode === 'jb18') {
+      jb18RequestAnalysis(fen);
+    } else if (engineMode === 'maia') {
       if (maiaSession) void predictMaia(fen);
       else if (maiaError) setStatus(maiaError);
     } else if (engineReady && !researchJob) requestAnalysis(fen);
@@ -2418,20 +3221,21 @@
   }
   function syncEngineUi() {
     const maia = engineMode === 'maia';
+    const jb18 = engineMode === 'jb18';
     const study = studyReviewPage();
-    humanButton.textContent = `${study ? 'Human style' : 'Enable human moves'}: ${maia ? 'ON' : 'OFF'}`;
-    humanButton.title = study ? 'Choose human probability model or precision search' : 'Switch between Maia 3 and Stockfish 19';
+    humanButton.textContent = jb18 ? 'Engine: JB-18' : `${study ? 'Human style' : 'Enable human moves'}: ${maia ? 'ON' : 'OFF'}`;
+    humanButton.title = 'Switch between Stockfish 19, Maia 3, and JerichBrylle-18';
     autoButton.textContent = `Auto-play: ${autoPlay ? 'ON' : 'OFF'}`;
     autoSideEl.setAttribute('aria-label', 'Your side for arrows and auto-play');
     nextButton.textContent = `Auto next bot game: ${autoNextBot ? 'ON' : 'OFF'}`;
     panel.querySelector('#maia-web-auto-row').hidden = false;
     panel.querySelector('#maia-web-next-row').hidden = false;
     panel.querySelector('#maia-web-head span').textContent = study ? 'Board Studio' :
-      maia ? 'Maia 79M · Human moves' : 'Stockfish 19';
-    panel.querySelector('#maia-web-stockfish-settings').hidden = maia;
-    panel.querySelector('#maia-web-stockfish-elo-row').hidden = maia;
-    panel.querySelector('#maia-web-stockfish-strength').hidden = maia;
-    stockfishCycleEl.hidden = maia || !stockfishAutoPlan ||
+      jb18 ? 'JerichBrylle-18' : maia ? 'Maia 79M · Human moves' : 'Stockfish 19';
+    panel.querySelector('#maia-web-stockfish-settings').hidden = maia || jb18;
+    panel.querySelector('#maia-web-stockfish-elo-row').hidden = maia || jb18;
+    panel.querySelector('#maia-web-stockfish-strength').hidden = maia || jb18;
+    stockfishCycleEl.hidden = maia || jb18 || !stockfishAutoPlan ||
       (stockfishAutoPlan.slot !== null && !autoPlay);
     panel.querySelector('#maia-web-maia-settings').hidden = !maia;
     panel.querySelector('#maia-web-maia-note').hidden = !maia;
@@ -2439,7 +3243,7 @@
     panel.querySelector('#maia-web-maia-note').textContent = study ?
       'Probability model · one pass; no search depth' : 'Maia 79M · one prediction pass; no search depth';
     const fitted = stockfishElo < STOCKFISH_NATIVE_MIN_ELO;
-    depthEl.disabled = !maia && fitted;
+    depthEl.disabled = (!maia && !jb18) ? fitted : true;
     depthEl.min = fitted ? String(LICHESS_FIT_DEPTH) : '10';
     depthEl.value = String(fitted ? LICHESS_FIT_DEPTH : depth);
     depthLabelEl.textContent = String(fitted ? LICHESS_FIT_DEPTH : depth);
@@ -2448,40 +3252,37 @@
     panel.querySelector('#maia-web-stockfish-strength').textContent = stockfishElo < STOCKFISH_NATIVE_MIN_ELO
       ? 'Lichess 5+0 sample · Stockfish 19 depth 6 · experimental, not Chess.com Elo'
       : `Native UCI_Elo ${stockfishElo} · six-move cycle overrides some choices`;
-    panel.querySelector('#maia-web-retry').textContent = maia ? (study ? 'Load model' : 'Load Maia') : 'Retry analysis';
+    panel.querySelector('#maia-web-retry').textContent = jb18 ? 'Retry JB-18' : maia ? (study ? 'Load model' : 'Load Maia') : 'Retry analysis';
     publishStreamState();
   }
   humanButton.addEventListener('click', () => {
     if (researchJob) { setStatus('Finish or cancel post-game research before switching engines.'); return; }
-    if (engineMode === 'stockfish') {
-      engineMode = 'maia';
-      saveSetting('engine', engineMode);
-      maiaGeneration++;
-      stopStockfishEngine();
-      livePending = null;
-      lastSearchResult = null;
-      autoPlayedFen = '';
-      clearPrediction();
-      syncEngineUi();
-      void loadMaia();
-    } else {
-      engineMode = 'stockfish';
-      saveSetting('engine', engineMode);
-      maiaGeneration++;
+    const nextMode = engineMode === 'stockfish' ? 'maia' : engineMode === 'maia' ? 'jb18' : 'stockfish';
+    const prevMode = engineMode;
+    engineMode = nextMode;
+    saveSetting('engine', engineMode);
+    maiaGeneration++;
+    if (prevMode === 'stockfish' || prevMode === 'jb18') stopStockfishEngine();
+    if (prevMode === 'maia') {
       maiaDownloadController?.abort();
       maiaDownloadController = null;
       const session = maiaSession;
       maiaSession = null;
       const running = maiaRun;
       const loading = maiaLoading;
-      autoPlayedFen = '';
-      clearPrediction();
-      syncEngineUi();
-      setStatus('Switching to Stockfish 19…');
       Promise.allSettled([running, loading]).then(() => session?.release?.())
-        .catch(error => console.warn('[Maia] Session release failed:', error))
-        .finally(() => { if (engineMode === 'stockfish') { startEngine(); scan(); } });
+        .catch(error => console.warn('[Maia] Session release failed:', error));
     }
+    livePending = null;
+    lastSearchResult = null;
+    autoPlayedFen = '';
+    jb18LastFen = '';
+    jb18SearchActive = false;
+    clearPrediction();
+    syncEngineUi();
+    if (nextMode === 'maia') void loadMaia();
+    else if (nextMode === 'jb18') { void jb18LoadBooks(); void startJB18Engine(); }
+    else { setStatus('Switching to Stockfish 19…'); startEngine().then(() => scan()); }
   });
   ratingEl.addEventListener('input', () => {
     maiaRating = Math.max(600, Math.min(2600, Number(ratingEl.value) || 2600));
@@ -2491,7 +3292,8 @@
     publishStreamState();
   });
   panel.querySelector('#maia-web-retry').addEventListener('click', () => {
-    if (engineMode === 'maia') void loadMaia();
+    if (engineMode === 'jb18') { jb18LastFen = ''; void jb18LoadBooks(); void startJB18Engine(); }
+    else if (engineMode === 'maia') void loadMaia();
     else startEngine();
   });
   autoButton.addEventListener('click', () => {
@@ -2629,7 +3431,8 @@
   autoSideEl.value = ['bottom', 'w', 'b'].includes(savedAutoSide) ? savedAutoSide : 'bottom';
   syncEngineUi();
   scan();
-  if (engineMode === 'maia') void loadMaia();
+  if (engineMode === 'jb18') { void jb18LoadBooks(); void startJB18Engine(); }
+  else if (engineMode === 'maia') void loadMaia();
   else startEngine();
   try {
     const savedSharedStreamer = readSetting('streamer');
