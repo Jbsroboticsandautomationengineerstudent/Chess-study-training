@@ -775,15 +775,8 @@
   let jb18PendingFen = null;
 
   function jb18RequestAnalysis(fen) {
-    if (engineMode !== 'jb18' || !game || fen === jb18LastFen) return;
-    jb18LastFen = fen;
+    if (engineMode !== 'jb18' || !game) return;
     if (!jb18BooksLoaded && !jb18BooksLoading) void jb18LoadBooks();
-
-    clearTimeout(autoPlayTimer);
-    autoPlayToken++;
-    showStockfishAutoPlan(null);
-
-    if (!game.moves().length) { setStatus('No legal moves in this position.'); return; }
 
     if (!engineReady && !engineStarting) {
       jb18PendingFen = fen;
@@ -791,6 +784,15 @@
       return;
     }
     if (!engineReady) { jb18PendingFen = fen; return; }
+
+    if (fen === jb18LastFen) return;
+    jb18LastFen = fen;
+
+    clearTimeout(autoPlayTimer);
+    autoPlayToken++;
+    showStockfishAutoPlan(null);
+
+    if (!game.moves().length) { setStatus('No legal moves in this position.'); return; }
 
     jb18PendingFen = null;
     jb18SearchActive = true;
@@ -849,20 +851,6 @@
           const best = allMoves[0];
           shownMoves = [{ uci: selected.uci, label: `${selected.cp >= 0 ? '+' : ''}${selected.cp} cp`,
             metric: 'JB-18 · engine score', rank: 1, color: STRONGEST_COLOR, icon: null, category: 'Best', opacity: 1 }];
-
-          if (multiArrowPage()) {
-            for (let i = 0; i < Math.min(allMoves.length, MAX_BOARD_ARROWS); i++) {
-              const m = allMoves[i];
-              if (m.uci === selected.uci) continue;
-              const loss = Math.max(0, best.cp - m.cp);
-              const cat = qualityFromLoss(loss, best.cp, m.cp, false).category;
-              const visual = REVIEW_PALETTE[cat];
-              shownMoves.push({ uci: m.uci, label: `${m.cp >= 0 ? '+' : ''}${m.cp} cp`,
-                metric: `${cat} · engine score`, rank: shownMoves.length + 1,
-                color: visual?.color || '#9ebcda', icon: visual?.icon, category: cat,
-                opacity: Math.max(0.42, 1 - shownMoves.length * 0.07) });
-            }
-          }
 
           movesEl.replaceChildren();
           for (const move of shownMoves) {
