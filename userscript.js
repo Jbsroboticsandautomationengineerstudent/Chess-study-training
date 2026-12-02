@@ -795,6 +795,8 @@
     if (!game.moves().length) { setStatus('No legal moves in this position.'); return; }
 
     jb18PendingFen = null;
+    const wasSearching = jb18SearchActive;
+    if (wasSearching && worker) worker.postMessage('stop');
     jb18SearchActive = true;
     const gen = ++jb18Generation;
     const ep = jb18InterpolateElo(jb18Elo);
@@ -802,15 +804,20 @@
     const legal = game.moves({ verbose: true }).map(m => `${m.from}${m.to}${m.promotion || ''}`);
     const multipv = Math.min(legal.length, 5);
 
-    configureStockfishStrength();
-    worker.postMessage('setoption name UCI_LimitStrength value false');
-    worker.postMessage(`setoption name MultiPV value ${multipv}`);
-    worker.postMessage(`position fen ${fen}`);
-    worker.postMessage(`go depth ${searchDepth}`);
-    setStatus(`JB-18 · analyzing depth ${searchDepth}…`);
+    function sendGoCommand() {
+      configureStockfishStrength();
+      worker.postMessage('setoption name UCI_LimitStrength value false');
+      worker.postMessage(`setoption name MultiPV value ${multipv}`);
+      worker.postMessage(`position fen ${fen}`);
+      worker.postMessage(`go depth ${searchDepth}`);
+      setStatus(`JB-18 · analyzing depth ${searchDepth}…`);
+    }
+
+    if (!wasSearching) sendGoCommand();
 
     const lines = new Map();
     let finished = false;
+    let waitingForStop = wasSearching;
 
     const originalOnMessage = worker.onmessage;
     worker.onmessage = event => {
@@ -820,6 +827,10 @@
       }
       for (const line of String(event.data).split(/\r?\n/)) {
         if (!line.trim()) continue;
+        if (waitingForStop) {
+          if (line.startsWith('bestmove ')) { waitingForStop = false; sendGoCommand(); }
+          continue;
+        }
         if (line.startsWith('info ') && !finished) {
           const score = /\bscore (cp|mate) (-?\d+)/.exec(line);
           if (!score || /\b(?:upperbound|lowerbound)\b/.test(line)) continue;
@@ -1113,8 +1124,14 @@
       activeSearch.stale = true;
       worker.postMessage('stop');
     }
+    if (jb18SearchActive && worker) {
+      worker.postMessage('stop');
+      jb18SearchActive = false;
+      ++jb18Generation;
+    }
     pendingSearch = null;
     lastFen = '';
+    jb18LastFen = '';
     movesEl.replaceChildren();
     categoryListEl.replaceChildren();
     categoryListSignature = '';
