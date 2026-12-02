@@ -798,9 +798,9 @@
     jb18SearchActive = true;
     const gen = ++jb18Generation;
     const ep = jb18InterpolateElo(jb18Elo);
-    const searchDepth = Math.max(ep.depth, 11);
+    const searchDepth = Math.min(Math.max(ep.depth, 10), 12);
     const legal = game.moves({ verbose: true }).map(m => `${m.from}${m.to}${m.promotion || ''}`);
-    const multipv = Math.min(legal.length, 20);
+    const multipv = Math.min(legal.length, 5);
 
     configureStockfishStrength();
     worker.postMessage('setoption name UCI_LimitStrength value false');
